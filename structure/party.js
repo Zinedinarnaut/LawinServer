@@ -1,8 +1,25 @@
 const Express = require("express");
 const express = Express.Router();
 const functions = require("./functions.js");
+const persistence = require("./persistence.js");
+
+function ensurePartyUp(res) {
+    const services = persistence.getServiceStatus();
+    if (services.party && services.party.status === "DOWN") {
+        res.status(503).json({
+            errorCode: "errors.com.lawinserver.party.down",
+            errorMessage: services.party.message || "Party service is currently unavailable.",
+            numericErrorCode: 12001,
+            originatingService: "party",
+            intent: "prod"
+        });
+        return false;
+    }
+    return true;
+}
 
 express.get("/party/api/v1/Fortnite/user/*", async (req, res) => {
+    if (!ensurePartyUp(res)) return;
     res.json({
         "current": [],
         "pending": [],
@@ -12,6 +29,7 @@ express.get("/party/api/v1/Fortnite/user/*", async (req, res) => {
 })
 
 express.post("/party/api/v1/Fortnite/parties", async (req, res) => {
+    if (!ensurePartyUp(res)) return;
     if (!req.body.join_info) return res.json({});
     if (!req.body.join_info.connection) return res.json({});
 
@@ -53,6 +71,7 @@ express.post("/party/api/v1/Fortnite/parties", async (req, res) => {
 })
 
 express.all("/party/api/v1/Fortnite/parties/*", async (req, res) => {
+    if (!ensurePartyUp(res)) return;
     res.status(204)
     res.end()
 })

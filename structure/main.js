@@ -323,12 +323,31 @@ express.get("/fortnite/api/game/v2/world/info", async (req, res) => {
     res.json(worldstw)
 })
 
+function getChatRoomsResponse() {
+    const rooms = [
+        {
+            roomName: "lawinserverglobal",
+            serverAddress: "ws://127.0.0.1",
+            type: "default"
+        }
+    ];
+
+    return {
+        GlobalChatRooms: rooms,
+        globalChatRooms: rooms
+    };
+}
+
 express.post("/fortnite/api/game/v2/chat/*/*/*/pc", async (req, res) => {
-    res.json({ "GlobalChatRooms": [{"roomName":"lawinserverglobal"}] })
+    res.json(getChatRoomsResponse());
 })
 
 express.post("/fortnite/api/game/v2/chat/*/recommendGeneralChatRooms/pc", async (req, res) => {
-    res.json({})
+    res.json(getChatRoomsResponse());
+})
+
+express.all("/fortnite/api/game/v2/chat/*", async (req, res) => {
+    res.json(getChatRoomsResponse());
 })
 
 express.get("/presence/api/v1/_/*/last-online", async (req, res) => {

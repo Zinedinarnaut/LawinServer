@@ -67,96 +67,250 @@ function GetVersionInfo(req) {
     return memory;
 }
 
+function hashString(input) {
+    const source = (input || "").toString();
+    let hash = 2166136261;
+    for (let i = 0; i < source.length; i++) {
+        hash ^= source.charCodeAt(i);
+        hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+    }
+    return (hash >>> 0);
+}
+
+function deterministicShuffle(entries, seed) {
+    const array = Array.isArray(entries) ? entries.slice() : [];
+    let state = hashString(seed);
+
+    for (let i = array.length - 1; i > 0; i--) {
+        state = (state * 1664525 + 1013904223) >>> 0;
+        const randomIndex = state % (i + 1);
+        const temp = array[i];
+        array[i] = array[randomIndex];
+        array[randomIndex] = temp;
+    }
+
+    return array;
+}
+
+function rotateStorefront(catalog, storefrontName, maxEntries, seed) {
+    const storefront = catalog.storefronts.find((value) => value.name === storefrontName);
+    if (!storefront || !Array.isArray(storefront.catalogEntries) || storefront.catalogEntries.length === 0) return;
+    const shuffled = deterministicShuffle(storefront.catalogEntries, seed);
+    storefront.catalogEntries = shuffled.slice(0, Math.max(1, Math.min(maxEntries, shuffled.length)));
+}
+
+function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function getStorefront(catalog, storefrontName) {
+    if (!catalog || !Array.isArray(catalog.storefronts)) return null;
+    return catalog.storefronts.find((storefront) => storefront && storefront.name === storefrontName) || null;
+}
+
+function extractCatalogTemplateIds(entry) {
+    if (!entry || !Array.isArray(entry.itemGrants)) return [];
+    return entry.itemGrants
+        .map((grant) => grant && grant.templateId)
+        .filter((templateId) => typeof templateId === "string" && templateId.length > 0);
+}
+
+function isBrCosmeticTemplateId(templateId) {
+    const value = (templateId || "").toLowerCase();
+    if (!value) return false;
+
+    return value.startsWith("athenacharacter:")
+        || value.startsWith("athenabackpack:")
+        || value.startsWith("athenapickaxe:")
+        || value.startsWith("athenaglider:")
+        || value.startsWith("athenadance:")
+        || value.startsWith("athenasprays:")
+        || value.startsWith("athenaspray:")
+        || value.startsWith("athenaemoji:")
+        || value.startsWith("athenaitemwrap:")
+        || value.startsWith("athenamusicpack:")
+        || value.startsWith("athenaloadingscreen:")
+        || value.startsWith("athenaskydivecontrail:")
+        || value.startsWith("athenapet:");
+}
+
+function isLegacyBrCompatibleOffer(entry) {
+    const templateIds = extractCatalogTemplateIds(entry);
+    if (templateIds.length === 0) return false;
+    return templateIds.every((templateId) => isBrCosmeticTemplateId(templateId));
+}
+
+function upsertMetaInfo(entry, key, value) {
+    if (!entry) return;
+    if (!Array.isArray(entry.metaInfo)) entry.metaInfo = [];
+
+    const existing = entry.metaInfo.find((meta) => meta && meta.key === key);
+    if (existing) {
+        existing.value = value;
+    } else {
+        entry.metaInfo.push({
+            key: key,
+            value: value
+        });
+    }
+}
+
+function setOfferPrice(offer, price) {
+    if (!offer || !Array.isArray(offer.prices) || !offer.prices[0]) return;
+    offer.prices[0].basePrice = price;
+    offer.prices[0].regularPrice = price;
+    offer.prices[0].finalPrice = price;
+}
+
+function setCatalogExpiration(catalog) {
+    const now = new Date();
+    const nextRefresh = new Date(Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate() + 1,
+        0,
+        0,
+        0,
+        0
+    ));
+
+    const expirationIso = nextRefresh.toISOString();
+    catalog.expiration = expirationIso;
+
+    if (!Array.isArray(catalog.storefronts)) return;
+    for (const storefront of catalog.storefronts) {
+        if (!storefront || !Array.isArray(storefront.catalogEntries)) continue;
+        for (const offer of storefront.catalogEntries) {
+            if (!offer || !Array.isArray(offer.prices) || !offer.prices[0]) continue;
+            offer.prices[0].saleExpiration = expirationIso;
+        }
+    }
+}
+
+function buildStorefrontSelection(pool, count, seedLabel) {
+    const shuffled = deterministicShuffle(pool, seedLabel);
+    if (shuffled.length === 0 || count <= 0) return [];
+
+    const selected = [];
+    for (let i = 0; i < count; i++) {
+        const offer = cloneJson(shuffled[i % shuffled.length]);
+        const baseOfferId = offer.offerId || offer.devName || `offer_${i}`;
+        offer.offerId = `${baseOfferId}_${seedLabel}_${i}`;
+        selected.push(offer);
+    }
+    return selected;
+}
+
 function getItemShop() {
-    const catalog = JSON.parse(JSON.stringify(require("./../responses/catalog.json")));
+    const catalog = cloneJson(require("./../responses/catalog.json"));
     const CatalogConfig = require("./../Config/catalog_config.json");
+    const includeLegacySeasonStore = (process.env.LAWIN_INCLUDE_LEGACY_SEASON_STORE || "0").toLowerCase();
+    const keepSeasonDefaults = includeLegacySeasonStore === "1" || includeLegacySeasonStore === "true";
+    const randomizeShop = (process.env.LAWIN_RANDOMIZE_ITEM_SHOP || "1").toLowerCase();
+    const shouldRandomizeShop = randomizeShop !== "0" && randomizeShop !== "false" && randomizeShop !== "off";
+    const dailyStorefront = getStorefront(catalog, "BRDailyStorefront");
+    const weeklyStorefront = getStorefront(catalog, "BRWeeklyStorefront");
+    const seasonStorefront = getStorefront(catalog, "BRSeasonStorefront");
+    const seasonOfferPool = Array.isArray(seasonStorefront && seasonStorefront.catalogEntries)
+        ? seasonStorefront.catalogEntries.filter((entry) => isLegacyBrCompatibleOffer(entry)).map((entry) => cloneJson(entry))
+        : [];
+    const seasonOfferByTemplate = new Map();
+
+    for (const offer of seasonOfferPool) {
+        const templateIds = extractCatalogTemplateIds(offer);
+        for (const templateId of templateIds) {
+            const key = templateId.toLowerCase();
+            if (!seasonOfferByTemplate.has(key)) seasonOfferByTemplate.set(key, cloneJson(offer));
+        }
+    }
+
+    if (dailyStorefront) dailyStorefront.catalogEntries = [];
+    if (weeklyStorefront) weeklyStorefront.catalogEntries = [];
 
     try {
-        for (var value in CatalogConfig) {
-            if (Array.isArray(CatalogConfig[value].itemGrants)) {
-                if (CatalogConfig[value].itemGrants.length != 0) {
-                    const CatalogEntry = {"devName":"","offerId":"","fulfillmentIds":[],"dailyLimit":-1,"weeklyLimit":-1,"monthlyLimit":-1,"categories":[],"prices":[{"currencyType":"MtxCurrency","currencySubType":"","regularPrice":0,"finalPrice":0,"saleExpiration":"9999-12-02T01:12:00Z","basePrice":0}],"meta":{"SectionId":"Featured","LayoutId":"LawinServer.99","TileSize":"Small","AnalyticOfferGroupId":"LawinServer/Attitude8","FirstSeen":"2/2/2020","inDate":"2018-04-30T00:00:00.000Z","outDate":"9999-12-31T23:59:59.999Z","color1":"#50C878","color2":"#1B5E20","textBackgroundColor":"#0D3D0D"},"matchFilter":"","filterWeight":0,"appStoreId":[],"requirements":[],"offerType":"StaticPrice","giftInfo":{"bIsEnabled":false,"forcedGiftBoxTemplateId":"","purchaseRequirements":[],"giftRecordIds":[]},"refundable":true,"metaInfo":[{"key":"SectionId","value":"Featured"},{"key":"LayoutId","value":"LawinServer.99"},{"key":"TileSize","value":"Small"},{"key":"AnalyticOfferGroupId","value":"LawinServer/Attitude8"},{"key":"FirstSeen","value":"2/2/2020"},{"key":"inDate","value":"2018-04-30T00:00:00.000Z"},{"key":"outDate","value":"9999-12-31T23:59:59.999Z"},{"key":"color1","value":"#50C878"},{"key":"color2","value":"#1B5E20"},{"key":"textBackgroundColor","value":"#0D3D0D"}],"displayAssetPath":"","itemGrants":[],"sortPriority":0,"catalogGroupPriority":0};
+        const configKeys = Object.keys(CatalogConfig || {});
+        for (const configKey of configKeys) {
+            const configEntry = CatalogConfig[configKey];
+            if (!configEntry || !Array.isArray(configEntry.itemGrants) || configEntry.itemGrants.length === 0) continue;
 
-                    if (value.toLowerCase().startsWith("daily")) {
-                        catalog.storefronts.forEach((storefront, i) => {
-                            if (storefront.name == "BRDailyStorefront") {
-                                CatalogEntry.requirements = [];
-                                CatalogEntry.itemGrants = [];
+            const grants = configEntry.itemGrants
+                .filter((grant) => typeof grant === "string")
+                .map((grant) => grant.trim())
+                .filter((grant) => grant.length > 0 && isBrCosmeticTemplateId(grant));
 
-                                for (var x in CatalogConfig[value].itemGrants) {
-                                    if (typeof CatalogConfig[value].itemGrants[x] == "string") {
-                                        if (CatalogConfig[value].itemGrants[x].length != 0) {
-                                            CatalogEntry.devName = CatalogConfig[value].itemGrants[0]
-                                            CatalogEntry.offerId = CatalogConfig[value].itemGrants[0]
+            if (grants.length === 0) continue;
 
-                                            CatalogEntry.requirements.push({ "requirementType": "DenyOnItemOwnership", "requiredId": CatalogConfig[value].itemGrants[x], "minQuantity": 1 })
-                                            CatalogEntry.itemGrants.push({ "templateId": CatalogConfig[value].itemGrants[x], "quantity": 1 });
-                                            CatalogEntry.meta.templateId = CatalogConfig[value].itemGrants[x];
-                                            CatalogEntry.metaInfo.push({ "key": "templateId", "value": CatalogConfig[value].itemGrants[x] })
-                                        }
-                                    }
-                                }
+            const sourceOffer = seasonOfferByTemplate.get(grants[0].toLowerCase());
+            if (!sourceOffer) continue;
 
-                                CatalogEntry.prices[0].basePrice = CatalogConfig[value].price
-                                CatalogEntry.prices[0].regularPrice = CatalogConfig[value].price
-                                CatalogEntry.prices[0].finalPrice = CatalogConfig[value].price
+            const offer = cloneJson(sourceOffer);
+            offer.devName = grants[0];
+            offer.offerId = `${configKey}_${grants[0].replace(/[^A-Za-z0-9:_-]/g, "_")}`;
+            offer.itemGrants = grants.map((templateId) => ({
+                templateId: templateId,
+                quantity: 1
+            }));
+            offer.requirements = grants.map((templateId) => ({
+                requirementType: "DenyOnItemOwnership",
+                requiredId: templateId,
+                minQuantity: 1
+            }));
 
-                                // Make featured items appear on the left side of the screen
-                                CatalogEntry.sortPriority = -1
+            if (!offer.meta || typeof offer.meta !== "object") offer.meta = {};
+            offer.meta.templateId = grants[0];
+            upsertMetaInfo(offer, "templateId", grants[0]);
 
-                                if (CatalogEntry.itemGrants.length != 0) {
-                                    catalog.storefronts[i].catalogEntries.push(CatalogEntry);
-                                }
-                            }
-                        })
-                    }
+            if (typeof configEntry.displayAssetPath === "string" && configEntry.displayAssetPath.length !== 0) {
+                offer.displayAssetPath = configEntry.displayAssetPath;
+                offer.meta.displayAssetPath = configEntry.displayAssetPath;
+                upsertMetaInfo(offer, "displayAssetPath", configEntry.displayAssetPath);
+            }
 
-                    if (value.toLowerCase().startsWith("featured")) {
-                        catalog.storefronts.forEach((storefront, i) => {
-                            if (storefront.name == "BRWeeklyStorefront") {
-                                CatalogEntry.requirements = [];
-                                CatalogEntry.itemGrants = [];
+            if (typeof configEntry.NewDisplayAssetPath === "string" && configEntry.NewDisplayAssetPath.length !== 0) {
+                offer.meta.NewDisplayAssetPath = configEntry.NewDisplayAssetPath;
+                upsertMetaInfo(offer, "NewDisplayAssetPath", configEntry.NewDisplayAssetPath);
+            } else if (offer.meta.NewDisplayAssetPath) {
+                delete offer.meta.NewDisplayAssetPath;
+            }
 
-                                for (var x in CatalogConfig[value].itemGrants) {
-                                    if (typeof CatalogConfig[value].itemGrants[x] == "string") {
-                                        if (CatalogConfig[value].itemGrants[x].length != 0) {
-                                            CatalogEntry.devName = CatalogConfig[value].itemGrants[0]
-                                            CatalogEntry.offerId = CatalogConfig[value].itemGrants[0]
+            const configuredPrice = Number(configEntry.price);
+            if (Number.isFinite(configuredPrice) && configuredPrice > 0) {
+                setOfferPrice(offer, Math.round(configuredPrice));
+            }
 
-                                            CatalogEntry.requirements.push({ "requirementType": "DenyOnItemOwnership", "requiredId": CatalogConfig[value].itemGrants[x], "minQuantity": 1 })
-                                            CatalogEntry.itemGrants.push({ "templateId": CatalogConfig[value].itemGrants[x], "quantity": 1 });
-                                            CatalogEntry.meta.templateId = CatalogConfig[value].itemGrants[x];
-                                            CatalogEntry.metaInfo.push({ "key":"templateId", "value": CatalogConfig[value].itemGrants[x] })
-                                        }
-                                    }
-                                }
-
-                                CatalogEntry.prices[0].basePrice = CatalogConfig[value].price
-                                CatalogEntry.prices[0].regularPrice = CatalogConfig[value].price
-                                CatalogEntry.prices[0].finalPrice = CatalogConfig[value].price
-
-                                CatalogEntry.meta.TileSize = "Normal"
-                                CatalogEntry.metaInfo[3].value = "Normal"
-
-                                if (CatalogEntry.itemGrants.length != 0) {
-                                    catalog.storefronts[i].catalogEntries.push(CatalogEntry);
-                                }
-                            }
-                        })
-                    }
-
-                    if (CatalogConfig[value].displayAssetPath.length != 0) {
-                        CatalogEntry.meta.displayAssetPath = CatalogConfig[value].displayAssetPath;
-                        CatalogEntry.metaInfo.push({"key":"displayAssetPath", "value": CatalogConfig[value].displayAssetPath})
-                    }
-                    if (CatalogConfig[value].NewDisplayAssetPath.length != 0) {
-                        CatalogEntry.meta.NewDisplayAssetPath = CatalogConfig[value].NewDisplayAssetPath;
-                        CatalogEntry.metaInfo.push({"key":"NewDisplayAssetPath", "value": CatalogConfig[value].NewDisplayAssetPath})
-                    }
-                }
+            if (configKey.toLowerCase().startsWith("daily")) {
+                if (dailyStorefront) dailyStorefront.catalogEntries.push(offer);
+            } else if (configKey.toLowerCase().startsWith("featured")) {
+                if (weeklyStorefront) weeklyStorefront.catalogEntries.push(offer);
             }
         }
     } catch (err) {}
+
+    if ((!dailyStorefront || dailyStorefront.catalogEntries.length === 0) || (!weeklyStorefront || weeklyStorefront.catalogEntries.length === 0)) {
+        const seedDate = new Date().toISOString().slice(0, 10);
+        const dailyFallback = buildStorefrontSelection(seasonOfferPool, 6, `legacy-daily-${seedDate}`);
+        const weeklyFallback = buildStorefrontSelection(seasonOfferPool, 2, `legacy-weekly-${seedDate}`);
+
+        if (dailyStorefront && dailyStorefront.catalogEntries.length === 0) {
+            dailyStorefront.catalogEntries = dailyFallback;
+        }
+
+        if (weeklyStorefront && weeklyStorefront.catalogEntries.length === 0) {
+            weeklyStorefront.catalogEntries = weeklyFallback;
+        }
+    }
+
+    if (!keepSeasonDefaults && seasonStorefront) {
+        seasonStorefront.catalogEntries = [];
+    }
+
+    if (shouldRandomizeShop) {
+        const seedDate = new Date().toISOString().slice(0, 10);
+        rotateStorefront(catalog, "BRDailyStorefront", 6, `daily-${seedDate}`);
+        rotateStorefront(catalog, "BRWeeklyStorefront", 2, `weekly-${seedDate}`);
+    }
+
+    setCatalogExpiration(catalog);
 
     return catalog;
 }

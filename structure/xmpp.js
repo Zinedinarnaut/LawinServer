@@ -1,11 +1,23 @@
 const WebSocket = require("ws").Server;
 const XMLBuilder = require("xmlbuilder");
 const XMLParser = require("xml-parser");
+const { URL } = require("url");
 
 const functions = require("./../structure/functions.js");
 const matchmaker = require("./matchmaker.js");
+const persistence = require("./persistence.js");
 
 const port = 80;
+
+function debugMatchmakingSocket(event, payload = {}) {
+    const enabled = (process.env.LAWIN_DEBUG_MATCHMAKING || "0").toString().trim().toLowerCase();
+    if (enabled !== "1" && enabled !== "true" && enabled !== "yes" && enabled !== "on") return;
+    try {
+        console.log(`[lawin:matchmaking:ws] ${event}`, JSON.stringify(payload));
+    } catch (err) {
+        console.log(`[lawin:matchmaking:ws] ${event}`, payload);
+    }
+}
 
 const wss = new WebSocket({ port: port }, () => console.log("XMPP and Matchmaker started listening on port", port));
 wss.on("error", (err) => {
@@ -15,10 +27,56 @@ wss.on("error", (err) => {
 
 global.Clients = [];
 
-wss.on('connection', async (ws) => {
+wss.on('connection', async (ws, req) => {
     ws.on('error', () => {});
-    
-    if (ws.protocol.toLowerCase() != "xmpp") return matchmaker(ws);
+
+    const protocol = (ws.protocol || "").toLowerCase();
+    const requestPath = (((req && req.url) || "/").split("?")[0] || "/").toLowerCase();
+    const isMatchmakingPath = requestPath.startsWith("/matchmaking");
+    if (isMatchmakingPath || (protocol && protocol !== "xmpp")) {
+        const mode = requestPath.startsWith("/matchmaking/stw") ? "STW" : "BR";
+        const host = (req && req.headers && req.headers.host) || "127.0.0.1";
+        let accountId = "";
+        let partyPlayerIds = [];
+        let bucketId = "";
+
+        try {
+            const parsedUrl = new URL(`ws://${host}${req.url || "/"}`);
+            accountId = (parsedUrl.searchParams.get("playerId") || parsedUrl.searchParams.get("accountId") || "").trim();
+            bucketId = (parsedUrl.searchParams.get("bucketId") || "").trim();
+            partyPlayerIds = (parsedUrl.searchParams.get("partyPlayerIds") || "")
+                .split(",")
+                .map((entry) => entry.trim())
+                .filter(Boolean);
+        } catch (err) {}
+
+        const cookieValues = parseCookies((req && req.headers && req.headers.cookie) || "");
+        if (!accountId && cookieValues.currentMatchmakingAccountId) {
+            accountId = cookieValues.currentMatchmakingAccountId;
+        }
+        if (partyPlayerIds.length === 0 && cookieValues.currentMatchmakingPartyIds) {
+            partyPlayerIds = cookieValues.currentMatchmakingPartyIds
+                .split(",")
+                .map((entry) => entry.trim())
+                .filter(Boolean);
+        }
+
+        debugMatchmakingSocket("connect", {
+            mode: mode,
+            path: requestPath,
+            accountId: accountId || "",
+            partyCount: partyPlayerIds.length,
+            bucketId: bucketId || ""
+        });
+
+        return matchmaker(ws, {
+            mode: mode,
+            accountId: accountId,
+            partyPlayerIds: partyPlayerIds,
+            bucketId: bucketId,
+            requestPath: requestPath
+        });
+    }
     
     var accountId = "";
     var jid = "";
@@ -28,8 +86,18 @@ wss.on('connection', async (ws) => {
 
     ws.on('message', async (message) => {
         if (Buffer.isBuffer(message)) message = message.toString();
-        const msg = XMLParser(message);
-        if (!msg.root) return Error(ws);
+        if (typeof message !== "string") return;
+        if (!message.trim()) return;
+
+        let msg = null;
+        try {
+            msg = XMLParser(message);
+        } catch (err) {
+            // Ignore malformed stanzas instead of forcing a disconnect loop.
+            return;
+        }
+
+        if (!msg.root) return;
 
         switch (msg.root.name) {
             case "open":
@@ -65,8 +133,6 @@ wss.on('connection', async (ws) => {
                 if (!functions.DecodeBase64(msg.root.content)) return Error(ws);
                 if (!functions.DecodeBase64(msg.root.content).includes("\u0000")) return Error(ws);
                 var decodedBase64 = functions.DecodeBase64(msg.root.content).split("\u0000");
-
-                if (global.Clients.find(i => i.accountId == decodedBase64[1])) return Error(ws);
 
                 accountId = decodedBase64[1];
 
@@ -129,6 +195,8 @@ wss.on('connection', async (ws) => {
             case "message":
                 if (!global.Clients.find(i => i.client == ws)) return Error(ws);
                 if (!msg.root.children.find(i => i.name == "body")) return;
+                const serviceStatus = persistence.getServiceStatus();
+                if (serviceStatus.chat && serviceStatus.chat.status === "DOWN") return;
                 var body = msg.root.children.find(i => i.name == "body").content;
 
                 if (msg.root.attributes.type) {
@@ -201,14 +269,19 @@ wss.on('connection', async (ws) => {
         }
     })
 
-    ws.on('close', () => RemoveClient(ws))
+    ws.on('close', () => {
+        RemoveClient(ws);
+    })
 })
 
 function RemoveClient(ws) {
     if (global.Clients.find(i => i.client == ws)) {
         updatePresenceForAll(ws, "{}", false, true);
 
-        console.log(`An xmpp client with the account id ${global.Clients.find(i => i.client == ws).accountId} has logged out.`);
+        const client = global.Clients.find(i => i.client == ws);
+        if (client) {
+            console.log(`An xmpp client with the account id ${client.accountId} has logged out.`);
+        }
 
         global.Clients.splice(global.Clients.findIndex(i => i.client == ws), 1);
     }
@@ -272,4 +345,18 @@ function ifJSON(str) {
         return false;
     }
     return true;
+}
+
+function parseCookies(cookieHeader) {
+    const cookies = {};
+    if (!cookieHeader || typeof cookieHeader !== "string") return cookies;
+    for (const chunk of cookieHeader.split(";")) {
+        const separatorIndex = chunk.indexOf("=");
+        if (separatorIndex === -1) continue;
+        const rawKey = chunk.slice(0, separatorIndex).trim();
+        const rawValue = chunk.slice(separatorIndex + 1).trim();
+        if (!rawKey) continue;
+        cookies[rawKey] = decodeURIComponent(rawValue);
+    }
+    return cookies;
 }
