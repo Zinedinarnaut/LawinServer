@@ -5,13 +5,59 @@ const path = require("path");
 const iniparser = require("ini");
 const config = iniparser.parse(fs.readFileSync(path.join(__dirname, "..", "Config", "config.ini")).toString());
 const functions = require("./functions.js");
-const catalog = functions.getItemShop();
+const resolver = require("./account-resolver.js");
+const profileStore = require("./profile-store.js");
+
+express.use(async (req, res, next) => {
+    let releaseProfiles = null;
+    let released = false;
+
+    const finalize = () => {
+        if (released) return;
+        released = true;
+        if (releaseProfiles) releaseProfiles();
+    };
+
+    res.on("finish", finalize);
+    res.on("close", finalize);
+
+    try {
+        if (req.originalUrl.toLowerCase().startsWith("/fortnite/api/game/v2/profile/")) {
+            const account = resolver.resolveAccountFromRequest(req, { allowAutoCreate: true });
+            if (account) {
+                req.lawinAccountId = account.id;
+                releaseProfiles = await profileStore.activateAccountProfiles(account.id);
+            }
+        }
+        return next();
+    } catch (err) {
+        finalize();
+        console.error("[lawin] failed to activate account profile context:", err.message);
+        return next(err);
+    }
+});
 
 express.use((req, res, next) => {
     if (!req.query.profileId && req.originalUrl.toLowerCase().startsWith("/fortnite/api/game/v2/profile/")) {
         return res.status(404).json({
             error: "Profile not defined."
         });
+    }
+
+    if (req.originalUrl.toLowerCase().startsWith("/fortnite/api/game/v2/profile/")) {
+        const profileId = (req.query.profileId || "").toString().trim().toLowerCase();
+        const cookieOptions = { maxAge: 1000 * 60 * 15 };
+
+        if (profileId) {
+            res.cookie("currentProfileId", profileId, cookieOptions);
+        }
+
+        const stwProfiles = new Set(["campaign", "theater0", "outpost0", "collection_book_people0", "collection_book_schematics0"]);
+        if (stwProfiles.has(profileId)) {
+            res.cookie("currentGameModeHint", "STW", cookieOptions);
+        } else if (profileId === "athena") {
+            res.cookie("currentGameModeHint", "BR", cookieOptions);
+        }
     }
 
     fs.readdirSync("./profiles").forEach((file) => {
@@ -5714,6 +5760,7 @@ express.post("/fortnite/api/game/v2/profile/*/client/PopulatePrerolledOffers", a
 
 // Purchase item
 express.post("/fortnite/api/game/v2/profile/*/client/PurchaseCatalogEntry", async (req, res) => {
+    const catalog = functions.getItemShop();
     const profile = require(`./../profiles/${req.query.profileId || "profile0"}.json`);
     const campaign = require("./../profiles/campaign.json");
     const athena = require("./../profiles/athena.json");

@@ -1,6 +1,88 @@
 const Express = require("express");
 const express = Express.Router();
 const functions = require("./functions.js");
+const persistence = require("./persistence.js");
+
+function localized(value) {
+    if (typeof value === "object" && value !== null) return value;
+    return { en: String(value || "") };
+}
+
+function toNewsMessage(entry) {
+    return {
+        image: entry.image || "https://fortnite-public-service-prod11.ol.epicgames.com/images/lawin.jpg",
+        hidden: false,
+        _type: "CommonUI Simple Message Base",
+        adspace: entry.adspace || "CUSTOM",
+        title: localized(entry.title || "Custom News"),
+        body: entry.body || "",
+        spotlight: false
+    };
+}
+
+function toMotdItem(entry) {
+    const title = entry.title || "Custom News";
+    const body = entry.body || "";
+    const image = entry.image || "https://fortnite-public-service-prod11.ol.epicgames.com/images/motd.png";
+    const tabTitleOverride = entry.tabTitleOverride || "Custom";
+    return {
+        contentType: "content-item",
+        contentId: entry.id || `custom-${Date.now()}`,
+        tcId: entry.id || `custom-${Date.now()}`,
+        contentFields: {
+            body: localized(body),
+            FullScreenBody: localized(body),
+            entryType: entry.websiteURL ? "Website" : "Text",
+            image: [
+                {
+                    width: 1920,
+                    height: 1080,
+                    url: image
+                }
+            ],
+            FullScreenBackground: {
+                Image: [
+                    {
+                        width: 1920,
+                        height: 1080,
+                        url: image
+                    }
+                ],
+                _type: "FullScreenBackground"
+            },
+            tabTitleOverride: tabTitleOverride,
+            TeaserTitle: localized(title),
+            tileImage: [
+                {
+                    width: 1024,
+                    height: 512,
+                    url: image
+                }
+            ],
+            TeaserBackground: {
+                Image: [
+                    {
+                        width: 1024,
+                        height: 512,
+                        url: image
+                    }
+                ],
+                _type: "TeaserBackground"
+            },
+            title: localized(title),
+            FullScreenTitle: localized(title),
+            VerticalTextLayout: false,
+            videoAutoplay: false,
+            videoLoop: false,
+            videoMute: false,
+            videoStreamingEnabled: false,
+            websiteButtonText: entry.websiteURL ? "Open" : "",
+            websiteURL: entry.websiteURL || ""
+        },
+        contentHash: `custom-${entry.id || Date.now()}`,
+        contentSchemaName: "MotdWebsiteNewsWithVideo"
+    };
+}
 
 express.get("/content/api/pages/fortnite-game/spark-tracks", async (req, res) => {
     const sparkTracks = require("./../responses/Athena/sparkTracks.json");
@@ -56,13 +138,31 @@ express.get("/content/api/pages/fortnite-game/seasonpasses", async (req, res) =>
 
 express.get("/content/api/pages/*", async (req, res) => {
     const contentpages = functions.getContentPages(req);
+    const news = persistence.getNews();
+
+    if (typeof news.loginMessage === "string" && news.loginMessage.trim()) {
+        try {
+            contentpages.loginmessage.loginmessage.message.body = localized(news.loginMessage);
+        } catch (err) {}
+    }
+
+    const brCustom = (news.battleroyalenews || []).filter((item) => item.enabled !== false);
+    const stwCustom = (news.savetheworldnews || []).filter((item) => item.enabled !== false);
+
+    if (brCustom.length > 0) {
+        contentpages.battleroyalenews.news.messages = brCustom.map(toNewsMessage).concat(contentpages.battleroyalenews.news.messages || []);
+    }
+    if (stwCustom.length > 0) {
+        contentpages.savetheworldnews.news.messages = stwCustom.map(toNewsMessage).concat(contentpages.savetheworldnews.news.messages || []);
+    }
 
     res.json(contentpages)
 })
 
 express.post("/api/v1/fortnite-br/*/target", async (req, res) => {
     const motd = JSON.parse(JSON.stringify(require("./../responses/Athena/motd.json")));
-    var language = req.body.language || req.body.parameters.language;
+    const news = persistence.getNews();
+    var language = req.body.language || (req.body.parameters && req.body.parameters.language);
     functions.chooseTranslationsInJSON(motd, req, language)
 
     if (req.body.hasOwnProperty("tags")) {
@@ -76,6 +176,11 @@ express.post("/api/v1/fortnite-br/*/target", async (req, res) => {
                 })
             })
         })    
+    }
+
+    const customMotd = (news.motd || []).filter((item) => item.enabled !== false);
+    if (customMotd.length > 0) {
+        motd.contentItems = customMotd.map(toMotdItem).concat(motd.contentItems || []);
     }
     
     res.json(motd)

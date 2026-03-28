@@ -6,6 +6,9 @@
 </div>
 <br>
 
+## Main Case Study
+[Main Case Study: Building a Cross-Version Fortnite Emulator Platform (Auth, Persistence, STW Sessions, Control APIs)](./docs/MAIN_CASE_STUDY.md)
+
 ## Credits
 | Name | Contributions |
 | --------------- | ----------- |
