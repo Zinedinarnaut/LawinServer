@@ -1,243 +1,290 @@
 # Main Case Study
-## Building a Cross-Version Fortnite Emulator Platform on macOS
+## Building a Legacy Fortnite Emulator Platform Under Real-World Constraints
 
-## Summary
-This case study covers a full-stack emulator engineering effort focused on three goals:
+## TL;DR
+This project started as a simple goal: run a private Fortnite stack locally on macOS and make Save the World missions playable from a clean account state.
 
-1. Build a real account and persistence foundation (instead of hardcoded local profiles).
-2. Improve live-service parity for legacy clients (service status, chat, item shop, auth flow).
-3. Lay dedicated-host groundwork for Save the World and Battle Royale match routing.
+It evolved into a multi-repo platform effort spanning:
 
-The project was executed on macOS (Apple Silicon), while targeting legacy Windows Fortnite clients via compatibility layers and custom backend routing.
+1. Emulator backend architecture.
+2. Runtime orchestration for Windows-only game binaries on Apple Silicon.
+3. Account/auth and progression persistence.
+4. Matchmaking, service status, chat/social, and operator controls.
+5. Dedicated-host groundwork for STW and BR.
 
-## Problem Statement
-Out-of-the-box emulator stacks were limited by:
+The outcome was not "perfect STW missions on day one." The real outcome was a hard-earned, deeply practical backend foundation built through iterative failure, explicit pivots, and aggressive debugging across protocol-sensitive legacy clients.
 
-1. File-only profile state and weak account boundaries.
-2. Fragile auth behavior that silently fell back to placeholder identities.
-3. Incomplete service orchestration (chat/party/matchmaking health was mostly static).
-4. Matchmaker stubs that did not consistently produce stable mission sessions.
-5. Poor operational ergonomics for running local environments repeatedly.
+This document is intentionally candid: what worked, what broke, what we tried, what we changed, and what we learned.
 
-From a product perspective, this blocked reliable "start fresh and play" experiences, especially for STW progression and mission entry flow.
+## Project Context
+Date context: the intensive stabilization run documented here was executed on March 28, 2026.
 
-## Objectives
-Primary objectives:
+Environment constraints:
 
-1. Move from ad-hoc profile writes to structured persistence with explicit account/session entities.
-2. Enforce registered-account auth flows while keeping controlled compatibility fallbacks.
-3. Add an operator-facing control surface for account, service, mission, and economy management.
-4. Improve matchmaking/session behavior enough to support dedicated-host style architecture.
-5. Improve developer operations (local bootstrap, datastores, scripts, runbooks).
+1. Host machine: MacBook Pro (Apple Silicon).
+2. Client target: old Windows Fortnite builds.
+3. Compatibility stack: Whisky/Vector/Game Porting Toolkit style paths.
+4. Backends in play: LawinServer-derived API stack, Reboot-Launcher auth backend, Project Reboot runtime.
 
-Secondary objectives:
+Core product goal:
 
-1. Stabilize chat connectivity paths.
-2. Improve item shop behavior for legacy storefront rendering.
-3. Add project documentation suitable for future collaborators.
+1. Registered account login.
+2. Reset progression behavior (especially STW) with controlled exceptions (founder entitlements).
+3. Mission queue to mission runtime path for STW.
+4. Operator control through APIs and web tooling.
 
-## Architecture Changes
-The biggest shift was moving from a monolithic route file mindset to domain modules with clear ownership.
+## Why This Case Study Exists
+Most engineering writeups only show the polished ending. This one captures the real sequence:
 
-### New Core Modules
+1. Injection attempts that froze the client.
+2. Version mismatch traps between client build and backend assumptions.
+3. "No matches available" loops caused by stubbed matchmaking paths.
+4. Account identity drift where placeholders leaked into live sessions.
+5. Profile reset behavior being undone by fallback persistence paths.
+6. Cross-repo architecture drift between game runtime and backend control plane.
+
+The value here is in the decisions and tradeoffs, not just the feature list.
+
+## Phase 0: Baseline and First Failure Modes
+### Initial objective
+Get legacy Fortnite running and connect it to a private backend quickly.
+
+### Immediate friction
+1. Legacy Fortnite client binaries were Windows-only.
+2. Runtime behavior under compatibility layers was unstable.
+3. Existing emulator defaults were BR-centric in many places while the target use case was STW mission flow.
+
+### First visible symptoms
+1. Client freeze shortly after injection.
+2. Matchmaking UI stuck at "Waiting for server" or "No matches available."
+3. Chat status showing unavailable.
+4. Storefront/detail mismatch behavior (BR item shell opening STW-like detail payloads).
+
+## Phase 1: Version and Runtime Iteration
+We tested multiple client versions and launch paths.
+
+### What we tried
+1. 1.10 flow under compatibility tooling.
+2. 3.1.1 path.
+3. 3.1 path.
+4. Repeated inject/restart cycles with clean process kills.
+
+### What kept breaking
+1. Freeze patterns tied to injection/runtime behavior.
+2. Version expectation drift between frontend strings and backend behavior.
+3. Queue handoff to live session failing despite frontend progression.
+
+### Key lesson
+A green frontend state is not proof of real server readiness. For legacy clients, many screens can appear healthy while mission-runtime handoff is still broken.
+
+## Phase 2: Strategic Pivot
+At this point, the right move was to stop chasing only client-side launch behavior and build a reliable backend control plane.
+
+We shifted from "patch until it works" to:
+
+1. Make identity and persistence deterministic.
+2. Make service state explicit and controllable.
+3. Make matchmaking/session lifecycle observable and API-driven.
+4. Add host orchestration hooks instead of relying on implicit injection behavior.
+
+This pivot changed the project from a fragile launcher experiment to an extensible backend platform.
+
+## Phase 3: Backend Foundation Buildout (LawinServer Fork)
+This became the largest body of work.
+
+### Major architecture additions
 1. `structure/persistence.js`
-- Central data layer for accounts, sessions, service status, player progression, STW sessions, host sessions, challenges, rewards, and news.
-- Defines canonical state shape and helper APIs for writes/reads.
-- Supports file store baseline with optional datastore synchronization.
-
 2. `structure/datastores.js`
-- Optional PostgreSQL and Redis integration.
-- JSON store synchronization for main state and admin-auth state.
-- Queue-based save scheduling to avoid write storms.
-- Pub/sub hooks for real-time propagation scenarios.
-
 3. `structure/profile-store.js`
-- Handles profile templates and account-scoped profile isolation.
-- Adds fresh-profile sanitization paths and STW reset logic while preserving founder-specific data when required.
-
 4. `structure/account-resolver.js`
-- Central account resolution from bearer token, request payloads, headers, and route patterns.
-- Supports registered-only auth mode and controlled fallback behavior.
-
 5. `structure/admin-auth.js`
-- Admin user registration/login/session model.
-- Password hashing and session TTL controls.
-- Bootstrap-key path for first-run setup.
-
 6. `structure/control.js`
-- Control-plane API surface under `/lawin/api/*`.
-- Includes account auth APIs, service toggles, STW progression reset, challenge and reward admin hooks, news management, and more.
-
 7. `structure/globalchat.js`
-- Dedicated chat websocket server flow for global chat pathing and future extensibility.
-
 8. `structure/host-orchestrator.js`
-- Dedicated-host orchestration abstraction.
-- Supports dry-run and launch-mode hooks to route mission lifecycle into host process management.
 
-### Existing Modules Refactored
-1. `structure/user.js`
-- Auth/token/account endpoints reworked for account-backed flow.
-- Registered-only mode support.
-- SDK patching for local routing and XMPP/chat wiring.
+### Why these mattered
+1. Account/session identity moved from implicit file behavior to explicit entities.
+2. Service health became runtime-configurable (`lightswitch`, `chat`, `party`, `matchmaking`).
+3. STW queue/session/host abstractions were formalized.
+4. Admin/operator capabilities became first-class APIs.
+5. Optional Postgres + Redis integration provided a growth path beyond local JSON-only state.
 
-2. `structure/matchmaking.js`
-- STW-aware mission session queue/join/start behavior.
-- Host orchestration hooks for mission starts.
-- Dynamic mode detection and session payload generation.
+### Operational upgrades
+1. Datastore compose setup.
+2. Environment templates.
+3. macOS helper scripts for launch, hosts, certs, and process control.
+4. Control API documentation for repeatable operations.
 
-3. `structure/matchmaker.js`
-- Websocket queue/status/play flow improved for mode-aware payloads.
+## Phase 4: Reboot-Launcher STW Matchmaking Wiring
+A dedicated STW session backend module was introduced and wired into route + websocket flows.
 
-4. `structure/xmpp.js`
-- Matchmaking websocket path parsing hardened.
-- Better isolation between XMPP traffic and matchmaking sockets.
+### Added/rewired
+1. STW session model and mission seed extraction.
+2. STW-aware ticket generation (`/matchmaking/stw` routing).
+3. `findPlayer` and `matchMakingRequest` from stub returns to session-backed payloads.
+4. Session lookup and join endpoints mapped to STW mode behavior.
+5. Websocket matchmaking payload flow adjusted to return stable STW session IDs.
 
-5. `index.js`
-- Startup sequence now initializes datastores, persistence, and admin auth before serving.
-- CORS and verbose request timing support added for debugging integrations.
+### Concrete result
+The backend started returning real STW session objects instead of empty arrays for critical matchmaking calls.
 
-## Data Model Strategy
-The model centered around stable identity and explicit domain boundaries:
+### Remaining gap
+Session creation and queue state improved, but mission-runtime acceptance remained sensitive and not yet fully deterministic for all STW mission transitions.
 
-1. `accounts`: identity + credentials + display metadata.
-2. `sessions`: bearer token lifecycle and expiration.
-3. `serviceStatus`: operational control for lightswitch/chat/party/matchmaking.
-4. `playerData`: progression, currencies, challenge state.
-5. `stwSessions`: mission queue/session state.
-6. `hostSessions`: dedicated-host launch lifecycle.
-7. `news`: battle royale + stw + motd channels.
-8. `chat`: persisted chat context with bounded history.
+## Phase 5: Project Reboot Runtime Hardening
+To reduce launcher fragility and prepare dedicated host behavior, runtime profile and headless boot support were added in the runtime repo.
 
-This made debugging and operator tooling far easier than mutating profile files directly during request handling.
+### Shipped in runtime layer
+1. Runtime boot config module.
+2. Profile-based mode selection (`br`, `stw`, etc.).
+3. Headless-safe startup gating.
+4. Documentation and launch script for host mode.
 
-## STW and Matchmaking Work
-A major focus was unblocking mission lifecycle routing:
+### Why this mattered
+It created a path to dedicated process semantics instead of treating everything as a GUI+inject lifecycle.
 
-1. Session creation from account context.
-2. Session join/start transitions.
-3. Host launch integration points.
-4. Mode-sensitive payload shaping for legacy client expectations.
+## Critical Struggles and How We Responded
+### 1) Injection freeze loop
+Problem:
+Client repeatedly froze after injection under macOS compatibility setup.
 
-This was intentionally designed as a dedicated-host-compatible foundation:
+Response:
+1. Multiple version swaps.
+2. Repeated full process cleanup and relaunch.
+3. Shift toward backend+runtime architecture instead of only injector troubleshooting.
 
-1. Backend remains control-plane source of truth.
-2. Host process acts as execution-plane runtime.
-3. Session IDs bridge queue events to mission runtime.
+Lesson:
+If launch transport is unstable, investing early in deterministic backend contracts preserves progress.
 
-## Service Status Controller
-A centralized service status model was introduced to let operators toggle behavior without patching code:
+### 2) "No matches available" even after login/queue
+Problem:
+Frontend reached queue states but mission handoff failed.
 
-1. `lightswitch`
-2. `chat`
-3. `party`
-4. `matchmaking`
+Response:
+1. Replaced stub matchmaking routes with STW session-backed responses.
+2. Added mode-aware websocket matchmaking pathing.
+3. Introduced host orchestration integration points.
 
-Use cases:
+Lesson:
+Queue UI states are necessary but not sufficient; the handoff contract must be explicit and traceable.
 
-1. Controlled maintenance windows.
-2. Isolated subsystem testing.
-3. Regression triage without total downtime.
+### 3) Account identity fallback contamination
+Problem:
+Placeholder identity paths could override expected registered account behavior.
 
-## Chat and Social Foundations
-Friend/party/chat routes were refactored to align with account-scoped identity:
+Response:
+1. Central account resolver.
+2. Registered-only auth mode controls.
+3. Primary-account and fallback logic made explicit rather than accidental.
 
-1. Consistent account IDs across auth and social APIs.
-2. Better separation of global chat transport.
-3. Reduced risk of random identity fallback bleeding into social state.
+Lesson:
+Identity must be a cross-cutting concern with one resolution policy, not scattered route-level assumptions.
 
-## Item Shop and Frontend Stability
-Legacy item shop behavior was improved with safer catalog generation and storefront fallback logic, especially for versions that render placeholders aggressively when daily/weekly content is empty.
+### 4) STW reset rollback behavior
+Problem:
+Accounts appeared reset, then old progression resurfaced.
 
-Result:
+Response:
+1. Added profile-store reset semantics.
+2. Added founder-preservation logic boundaries.
+3. Added API-level reset controls with explicit flags.
 
-1. Better client stability in store screens.
-2. Reduced malformed item-detail views.
-3. Improved testing confidence for purchase code paths.
+Lesson:
+Reset workflows need strong source-of-truth rules and anti-regression checks across all write paths.
 
-## Local Ops and Developer Experience
-To make repeated test cycles sustainable, the project added:
+### 5) Chat and social inconsistency
+Problem:
+Global chat connect state and social behavior were not consistently aligned with backend status.
 
-1. Datastore compose stack (`docker-compose.datastores.yml`).
-2. Env templates (`.env.datastores.example`).
-3. macOS scripts for hosts, proxy, certs, and launch flows.
-4. Control API docs and runbooks.
+Response:
+1. Service-status controls.
+2. Dedicated global chat router.
+3. XMPP/matchmaking websocket path separation.
 
-This significantly lowered setup friction and made onboarding less fragile.
+Lesson:
+Transport and feature flags must be coordinated; mixed socket responsibilities create silent failures.
 
-## Security and Access Notes
-Improvements made:
+## Architectural Decisions That Changed the Trajectory
+1. Decoupling control plane from runtime execution.
+2. Treating STW mission queue/session lifecycle as real domain objects.
+3. Moving from ad-hoc profile mutation to explicit persistence services.
+4. Adding operator/admin APIs early to make debugging and resets cheap.
+5. Writing runbooks/scripts to remove local setup noise from each test iteration.
 
-1. Password-hash based admin auth.
-2. Session-based admin token flow.
-3. Optional bootstrap key for first user setup.
-4. Explicit account registration and login APIs.
+## What We Shipped (High Confidence)
+1. Account and session persistence backbone.
+2. Registered-account-capable auth model with controlled compatibility behavior.
+3. Control API for accounts, service state, STW reset/economy/missions, news, rewards.
+4. Datastore integration options (Postgres/Redis).
+5. STW session scaffolding and matchmaking route rewiring in backend layers.
+6. Runtime profile/headless host groundwork in Project Reboot.
+7. Portfolio-quality documentation and repo hygiene for long-term maintainability.
 
-Remaining hardening recommendations:
+## What Was Still Not Fully Solved
+1. End-to-end STW mission reliability for all queue-to-runtime transitions in local macOS compatibility conditions.
+2. Deterministic mission host handshake under every tested version/runtime combination.
+3. Complete elimination of edge-case identity fallback in all legacy call variants.
 
-1. Rotate bootstrap/admin credentials outside repo.
-2. Add rate limits for auth endpoints.
-3. Add audit events for privileged actions.
-4. Add scoped roles (viewer/operator/admin).
+This is important: unresolved items were not hidden. They were isolated and converted into explicit next-step engineering tasks.
 
-## Tradeoffs and Constraints
-Key constraints:
+## Brutally Honest Postmortem
+What went right:
 
-1. Legacy clients have inconsistent expectations by version.
-2. Emulator behavior is often discovered empirically.
-3. Local macOS compatibility layers introduce launch variability.
-4. STW mission runtime coupling remains sensitive.
+1. We stopped pretending this was a one-file fix.
+2. We invested in architecture while debugging, so failed runs still produced reusable progress.
+3. We moved from emotional thrash to diagnosable subsystems.
+4. We preserved momentum across three repos and multiple pivots.
 
-Design tradeoffs:
+What went wrong:
 
-1. Keep compatibility fallbacks for selected legacy routes while enforcing registered-account mode where possible.
-2. Use JSON-state store as immediate source of truth with optional SQL sync for durability and future analytics.
-3. Prioritize deterministic backend control over perfect one-pass gameplay parity.
+1. Too much early time was spent trying to brute-force unstable launch/runtime behavior.
+2. Version/client/runtime assumptions changed faster than route-level patches could keep up.
+3. Some local live profile artifacts polluted tests before stronger reset boundaries were established.
 
-## Outcomes
-What this work delivered:
+What I would do first on a clean restart:
 
-1. A real account + session + persistence backbone.
-2. A control API suitable for admin panel and automation use.
-3. Mode-aware matchmaking/session scaffolding with dedicated-host integration points.
-4. Better local operations and clearer runbooks.
-5. A cleaner architecture for incremental feature growth.
+1. Define a strict mission lifecycle contract before any new client tests.
+2. Instrument all queue/session/host transitions with structured events.
+3. Enforce registered-only account mode from day one.
+4. Add reproducible integration tests for `queue -> session -> join -> start` before gameplay tuning.
 
-What remains for full production-grade STW mission reliability:
+## Repository-Level Deliverables
+### LawinServer (platform foundation)
+1. Persistence, auth resolver, admin auth, control API, datastore layer, profile-store, global chat, host orchestrator.
+2. Updated startup, social/service flows, and route integrations.
+3. Ops docs and scripts.
+4. Main case-study artifact.
 
-1. Tighter host/runtime handshake contract.
-2. Deterministic mission transition telemetry.
-3. More robust matchmaking-host reconciliation on failure paths.
-4. End-to-end mission completion write-back verification at scale.
+### Reboot-Launcher (STW backend wiring)
+1. STW session backend module.
+2. Matchmaking route rewiring for STW flows.
+3. Matchmaker websocket mode handling improvements.
+4. XMPP socket routing hardening.
 
-## What I Would Build Next
-1. Event-sourced mission lifecycle logs (`queued -> assigned -> launched -> joined -> completed`).
-2. Typed API contracts (OpenAPI + generated client).
-3. Replayable integration tests for auth + matchmaking + mission transition.
-4. Redis-backed cross-process party/chat state fanout.
-5. Dedicated admin UI with role-scoped controls.
+### Project-Reboot-3.0 (runtime groundwork)
+1. Runtime boot config module.
+2. Headless/dedicated mode path.
+3. Runtime profile docs and launch script.
 
-## Portfolio Value
-This project demonstrates:
+## Why This Is Portfolio-Worthy
+This project demonstrates practical engineering under hostile constraints:
 
-1. Systems thinking across backend architecture, runtime integration, and operator tooling.
-2. Ability to stabilize a legacy/protocol-sensitive environment under real constraints.
-3. Practical full-stack ownership: APIs, persistence, orchestration, docs, and developer experience.
-4. Product judgment: choosing foundations that unlock future features instead of stacking brittle patches.
+1. Multi-repo systems integration.
+2. Legacy protocol compatibility work.
+3. Backend architecture refactoring while product pressure is high.
+4. Honest failure analysis and iterative recovery.
+5. Turning unstable local experimentation into structured platform capabilities.
 
-## Repository Map (Key Files)
-1. `index.js`
-2. `structure/control.js`
-3. `structure/persistence.js`
-4. `structure/profile-store.js`
-5. `structure/account-resolver.js`
-6. `structure/admin-auth.js`
-7. `structure/datastores.js`
-8. `structure/matchmaking.js`
-9. `structure/matchmaker.js`
-10. `structure/xmpp.js`
-11. `structure/host-orchestrator.js`
-12. `CONTROL_API.md`
+It is not a "perfect success" story. It is a high-signal engineering story: making meaningful technical progress in a messy, real environment.
 
-## Closing
-The most important outcome was not a single endpoint or script; it was replacing a fragile emulator setup with a coherent backend foundation that can evolve. Even where client/runtime constraints remain, the platform now has the architecture needed to iterate with confidence.
+## Final Reflection
+The biggest win was not one endpoint, one script, or one branch merge.
+
+The biggest win was converting a chaotic emulator setup into a platform with real boundaries:
+
+1. Identity boundaries.
+2. Persistence boundaries.
+3. Control-plane boundaries.
+4. Runtime orchestration boundaries.
+
+Even with unresolved STW mission runtime edge cases, the work shifted the project from brittle trial-and-error toward a system that can be reasoned about, tested, and improved deliberately.
